@@ -1,0 +1,177 @@
+# Regenerate ONLY the sda partition plan (GPT images + ESP image) for a chosen
+# `linux` size, reusing the already-published UKI. Artifacts only. NEVER writes
+# to a tablet.
+#
+# Why this exists: the GPT and the ESP are coupled (BOOT0.BIN stores the
+# `linux` start LBA + PARTUUID), so changing `--gib` means both must be
+# regenerated together. Doing it here avoids rebuilding the kernel/rootfs.
+name: pad2-kali-layout
+
+on:
+  workflow_dispatch:
+    inputs:
+      kali_gib:
+        description: Size of the `linux` partition in GiB
+        required: true
+        default: "180"
+      esp_mib:
+        description: Size of the `esp` partition in MiB
+        required: true
+        default: "512"
+      publish_release:
+        description: Replace the GPT/ESP assets in the private pad2-artifacts release
+        required: true
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  layout:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      KALI_GIB: ${{ inputs.kali_gib }}
+      ESP_MIB: ${{ inputs.esp_mib }}
+    steps:
+      - name: Check out this scaffold
+        uses: actions/checkout@v4
+
+      - name: Check out pad2-os from source
+        uses: actions/checkout@v4
+        with:
+          repository: conasg/pad2-os
+          ref: main
+          path: pad2-os
+
+      - name: Record upstream revision
+        run: |
+          set -euo pipefail
+          echo "pad2-os $(git -C pad2-os rev-parse HEAD)" | tee upstream-revisions.txt
+
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 dosfstools mtools e2fsprogs fdisk
+          command -v python3 mkfs.vfat mmd mcopy fsck.fat
+
+      - name: Fetch verified GPT dumps and the current UKI from the private release
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" --dir artifacts \
+            --pattern 'sda-gpt-primary.img' \
+            --pattern 'sda-gpt-backup.img' \
+            --pattern 'pad2-kali-*.efi' \
+            --pattern 'SHA256SUMS'
+          ls -l artifacts
+          test "$(ls -1 artifacts/pad2-kali-*.efi | wc -l)" = 1
+
+      - name: Plan the new GPT (offline)
+        run: |
+          set -euo pipefail
+          mkdir -p out/gpt
+          python3 pad2-os/scripts/install/gpt-linux.py check \
+            artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img
+          python3 pad2-os/scripts/install/gpt-linux.py make \
+            artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img \
+            --gib "$KALI_GIB" --esp-mib "$ESP_MIB" -o out/gpt 2>&1 | tee out/gpt-plan.txt
+          python3 pad2-os/scripts/install/gpt-linux.py check \
+            out/gpt/sda-gpt-primary-new.img out/gpt/sda-gpt-backup-new.img
+
+      - name: Build the matching ESP image
+        run: |
+          set -euo pipefail
+          uki=""
+          for f in artifacts/pad2-kali-*.efi; do uki="$f"; break; done
+          test -n "$uki"
+          bash pad2-os/scripts/install/provision-esp.sh \
+            --layout out/gpt/esp-layout.json \
+            --uki "$uki" \
+            --output out/esp.img \
+            --label Kali \
+            --default linux \
+            --local
+
+      - name: Verify ESP geometry and UKI sections
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, struct, pathlib, sys
+          img = pathlib.Path('out/esp.img')
+          b = img.read_bytes()[:512]
+          bps = struct.unpack_from('<H', b, 11)[0]
+          spc, fats = b[13], b[16]
+          sig = struct.unpack_from('<H', b, 510)[0]
+          print(f'esp.img: {img.stat().st_size} bytes, bytesPerSector={bps}, '
+                f'sectorsPerCluster={spc}, fats={fats}, sig=0x{sig:04X}')
+          layout = json.load(open('out/gpt/esp-layout.json'))
+          print('layout:', json.dumps(layout, indent=2))
+          assert bps == 4096, 'ESP sector size must be 4096'
+          assert sig == 0xAA55, 'missing FAT boot signature'
+          assert img.stat().st_size == layout['esp']['size'] * layout['sector_size']
+          print('ESP geometry: OK')
+          PY
+          uki=""
+          for f in artifacts/pad2-kali-*.efi; do uki="$f"; break; done
+          python3 scripts/verify-uki-sections.py "$uki"
+
+      - name: Show the plan in the job summary
+        run: |
+          set -euo pipefail
+          {
+            echo '## pad2-kali layout plan'
+            echo ''
+            echo "linux = ${KALI_GIB} GiB, esp = ${ESP_MIB} MiB"
+            echo ''
+            echo '```'
+            cat out/gpt-plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload layout artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pad2-kali-layout-${{ github.run_id }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            out/gpt/sda-gpt-primary-new.img
+            out/gpt/sda-gpt-backup-new.img
+            out/gpt/esp-layout.json
+            out/gpt-plan.txt
+            out/esp.img
+            upstream-revisions.txt
+
+      - name: Publish GPT/ESP and refresh SHA256SUMS
+        if: ${{ inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, pathlib
+          sums = {}
+          old = pathlib.Path('artifacts/SHA256SUMS')
+          if old.is_file():
+              for line in old.read_text().splitlines():
+                  parts = line.split()
+                  if len(parts) == 2:
+                      sums[pathlib.Path(parts[1]).name] = parts[0]
+          for p in ('out/gpt/sda-gpt-primary-new.img',
+                    'out/gpt/sda-gpt-backup-new.img',
+                    'out/gpt/esp-layout.json',
+                    'out/esp.img'):
+              f = pathlib.Path(p)
+              sums[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
+          text = ''.join(f'{h}  {n}\n' for n, h in sorted(sums.items()))
+          pathlib.Path('SHA256SUMS').write_text(text)
+          print(text, end='')
+          PY
+          gh release upload pad2-artifacts \
+            out/gpt/sda-gpt-primary-new.img \
+            out/gpt/sda-gpt-backup-new.img \
+            out/gpt/esp-layout.json \
+            out/esp.img \
+            SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber

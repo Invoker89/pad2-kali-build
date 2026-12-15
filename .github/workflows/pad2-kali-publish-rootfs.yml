@@ -1,0 +1,72 @@
+# Re-publish the rootfs image from a completed build run as SPLIT release assets.
+#
+# Why: standalone workflow artifacts live in a store that downloads at ~0.16 MB/s
+# from this network, while release assets come down at ~8 MB/s. Release assets
+# are capped at 2 GiB each, so the 2.8 GB zst is split into <2 GiB parts.
+#
+# Artifacts only. NEVER touches a tablet.
+name: pad2-kali-publish-rootfs
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build run id whose pad2-kali-arm64-<run_id> artifact holds rootfs.img.zst
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Check out this scaffold
+        uses: actions/checkout@v4
+
+      - name: Download the build artifact
+        run: |
+          set -euo pipefail
+          mkdir -p in
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "pad2-kali-arm64-$RUN_ID" --dir in
+          find in -name 'rootfs.img.zst' -print -exec ls -l {} \;
+          test "$(find in -name 'rootfs.img.zst' | wc -l)" = 1
+          cp "$(find in -name 'rootfs.img.zst' | head -1)" rootfs.img.zst
+
+      - name: Hash and split into <2 GiB parts
+        run: |
+          set -euo pipefail
+          sha256sum rootfs.img.zst | tee rootfs.img.zst.sha256
+          size=$(stat -c %s rootfs.img.zst)
+          echo "zst size: $size bytes"
+          split -b 1900M -d -a 2 rootfs.img.zst rootfs.img.zst.part-
+          ls -l rootfs.img.zst.part-*
+          # Order + hashes so the local side can reassemble deterministically.
+          {
+            echo "rootfs.img.zst $size bytes, split into:"
+            sha256sum rootfs.img.zst.part-*
+            echo "reassemble: cat rootfs.img.zst.part-* > rootfs.img.zst"
+          } > rootfs.img.zst.parts.txt
+          cat rootfs.img.zst.parts.txt
+          {
+            echo '## rootfs split'
+            echo ''
+            echo '```'
+            cat rootfs.img.zst.parts.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish parts to the private release
+        run: |
+          set -euo pipefail
+          gh release upload pad2-artifacts \
+            rootfs.img.zst.part-* \
+            rootfs.img.zst.sha256 \
+            rootfs.img.zst.parts.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

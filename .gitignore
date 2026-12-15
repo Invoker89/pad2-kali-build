@@ -1,0 +1,8 @@
+# Never commit per-unit backups, calibration, keys, firmware, OTA, or GPT dumps.
+artifacts/*
+# Optional local-only per-unit Bluetooth address (prefer the workflow input).
+config/bt_bdaddr
+
+kali-os-release
+__pycache__/
+*.pyc

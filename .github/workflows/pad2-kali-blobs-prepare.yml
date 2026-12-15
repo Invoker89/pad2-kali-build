@@ -1,0 +1,183 @@
+# Assemble pad2-blobs.tar for OPD2403 (caihong) on a native arm64 runner.
+#
+# Inputs are private release assets (tag: pad2-artifacts), never committed:
+#   pad2-blobs-inputs.tar.xz - verified backup slices + pre-extracted ODM/VENDOR
+#                              payload from the live dm-verity mounts
+# The stock 7.2 GiB OTA is NOT uploaded; see scripts/make-pad2-blobs.sh for the
+# single documented difference from upstream extract-blobs.sh.
+#
+# Output: pad2-blobs.tar (+ sha256, file manifest) as a workflow artifact and,
+# optionally, as a private release asset for pad2-kali-build.
+name: pad2-kali-blobs-prepare
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_sensors:
+        description: Pass --skip-sensors (not recommended)
+        required: true
+        default: "false"
+      publish_release:
+        description: Publish pad2-blobs.tar to the private pad2-artifacts release
+        required: true
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_ASSET: pad2-blobs-inputs.tar.xz
+    steps:
+      - name: Check out this scaffold
+        uses: actions/checkout@v4
+
+      - name: Check out pad2-os from source
+        uses: actions/checkout@v4
+        with:
+          repository: conasg/pad2-os
+          ref: main
+          path: pad2-os
+
+      - name: Record upstream revisions
+        run: |
+          set -euo pipefail
+          echo "pad2-os $(git -C pad2-os rev-parse HEAD)" | tee upstream-revisions.txt
+          uname -m
+          docker version --format '{{.Server.Arch}} {{.Server.Version}}'
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq device-tree-compiler e2fsprogs curl ca-certificates xz-utils
+          command -v dtc fdtget debugfs curl sha256sum
+
+      - name: Fetch verified private inputs from release
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts inputs
+          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+            --pattern "$INPUT_ASSET" --dir artifacts
+          sha256sum artifacts/"$INPUT_ASSET" | tee artifacts/inputs.sha256
+          tar -xJf artifacts/"$INPUT_ASSET" -C inputs
+          test -d inputs/partitions
+          test -d inputs/inventory/firmware
+          test -d inputs/extra/wifi
+          find inputs -maxdepth 2 -type d | sort
+
+      - name: Verify every non-reconstructable input before use
+        run: |
+          set -euo pipefail
+          cd inputs
+          fail=0
+          chk() { # path expected_sha256
+            if [ ! -s "$1" ]; then echo "MISSING $1"; fail=1; return; fi
+            got=$(sha256sum "$1" | cut -d' ' -f1)
+            if [ -n "${2:-}" ] && [ "$got" != "$2" ]; then
+              echo "SHA MISMATCH $1 got=$got want=$2"; fail=1
+            else
+              echo "OK  $1  $got"
+            fi
+          }
+          chk inventory/devicetree/live.dtb f2099a6ba808fb1e90a6f7417fd6b78f3bba6fee38d3d73d72a1440b508c2002
+          chk inventory/firmware/vendor_firmware/CAMERA_ICP.mbn 8bd06fe9fa18b4d6f19abe4bca5e2e822d7b81d8d19daf505c21ea5aa214a91c
+          chk inventory/firmware/vendor_firmware/vpu33_4v.mbn ba9cdec5b4e2e3a911f439a22f58b5d147ba02e4b65525f19b1a1b448aded8bd
+          chk inventory/firmware/vendor_dsp/adsp/sns_tppe.so
+          chk inventory/firmware/vendor_firmware_mnt/image/adsp.mdt
+          chk inventory/firmware/vendor_firmware_mnt/image/cdsp.mdt
+          chk inventory/firmware/vendor_firmware_mnt/image/kiwi/amss20.bin
+          chk inventory/firmware/vendor_firmware_mnt/image/kiwi/phy_ucode20.elf
+          chk inventory/firmware/vendor_bt_firmware/image/hmtbtfw20.tlv
+          chk inventory/firmware/odm_firmware/aw882xx_acf.bin
+          chk inventory/system/soc0.txt
+          chk inventory/system/getprop.txt
+          chk partitions/persist.img
+          chk partitions/boot_a.img
+          chk extra/wifi/bdwlan.elf
+          chk extra/wifi/regdb.bin
+          chk extra/odm/etc/sensor/config/json_list
+          chk extra/vendor/etc/sensors/config/json.lst
+          chk extra/vendor/etc/sensors/sns_reg_config
+          for k in hw_platform platform_subtype platform_subtype_id platform_version; do
+            grep -q "^$k: " inventory/system/soc0.txt || { echo "soc0 missing $k"; fail=1; }
+          done
+          if [ "$fail" = 1 ]; then echo "ABORT: input verification failed"; exit 1; fi
+
+      - name: Assemble blobs (mirrors upstream extract-blobs.sh)
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.skip_sensors }}" = "true" ]; then extra+=(--skip-sensors); fi
+          bash scripts/make-pad2-blobs.sh \
+            --backup inputs \
+            --extra inputs/extra \
+            --pad2os pad2-os \
+            --out out \
+            "${extra[@]}"
+
+      - name: Verify pad2-blobs.tar structure and identity
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c pad2-blobs.tar.sha256
+          tar -tf pad2-blobs.tar > /tmp/tar.list
+          fail=0
+          req() { grep -qxF "$1" /tmp/tar.list || { echo "MISSING IN TAR: $1"; fail=1; }; }
+          req firmware/csot-ppc100hb1-1.fw
+          req firmware/qcom/sm8650/CAMERA_ICP.mbn
+          req firmware/qcom/sm8650/oneplus/caihong/aw882xx_acf.bin
+          req firmware/qcom/caihong/OnePlus-Pad-2-tplg.bin
+          req firmware/ath12k/WCN7850/hw2.0/amss.bin
+          req firmware/ath12k/WCN7850/hw2.0/m3.bin
+          req firmware/ath12k/WCN7850/hw2.0/board-2.bin
+          req firmware/qca/hmtbtfw20.tlv
+          req firmware/updates/qcom/vpu/vpu33_p4.mbn
+          req unit/stock-boot.img
+          req unit/aw_cali.bin
+          if [ "${{ inputs.skip_sensors }}" != "true" ]; then
+            req sensors/vendor/dsp/adsp/sns_tppe.so
+            req sensors/vendor/etc/sensors/socinfo/hw_platform
+            req sensors/vendor/etc/sensors/sns_reg_config
+            req unit/sensors/registry/sns_reg_version
+            req unit/sensors/registry/parsed_file_list.csv
+          fi
+          # sanity: only the unit stock boot may be an .img; no OTA/raw backup material
+          if grep -E '\.img$' /tmp/tar.list | grep -vqF 'unit/stock-boot.img'; then
+            echo "unexpected .img payloads in tar"; fail=1
+          fi
+          test "$(find . -name '*.deb' -o -name '*.zip' | wc -l)" = 0
+          echo "--- file counts ---"
+          wc -l < /tmp/tar.list
+          echo "--- sizes ---"
+          ls -l pad2-blobs.tar
+          cat pad2-blobs.tar.sha256
+          if [ "$fail" = 1 ]; then exit 1; fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pad2-blobs-${{ github.run_id }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            out/pad2-blobs.tar
+            out/pad2-blobs.tar.sha256
+            out/pad2-blobs.tar.list
+            out/pad2-blobs-files.sha256
+            upstream-revisions.txt
+
+      - name: Publish pad2-blobs.tar to private release
+        if: ${{ inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          gh release upload pad2-artifacts \
+            out/pad2-blobs.tar \
+            out/pad2-blobs.tar.sha256 \
+            out/pad2-blobs-files.sha256 \
+            upstream-revisions.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,377 @@
+# Build an ESP for the UEFI Shelf's NATIVE Linux path and publish it as
+# esp-native-dbg.img. No UKI/ukify involved: the Shelf itself supplies the
+# initrd and device tree to the kernel (docs/UEFI-BOOTLOADER-SPEC.md).
+#
+# Artifacts only. NEVER writes to a tablet.
+name: pad2-kali-native-esp
+
+on:
+  workflow_dispatch:
+    inputs:
+      bt_bdaddr:
+        description: >-
+          Ваш Bluetooth BD_ADDR для встроенного QCA-контроллера
+          (AA:BB:CC:DD:EE:FF). Можно оставить пустым, если он уже лежит в
+          pad2-blobs.tar (unit/bt_bdaddr) или в локальном config/bt_bdaddr.
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  native-esp:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out this scaffold
+        uses: actions/checkout@v4
+
+      - name: Check out pad2-os from source
+        uses: actions/checkout@v4
+        with:
+          repository: conasg/pad2-os
+          # Pinned, not main: the kernel cache key hashes files from this tree,
+          # so a moving branch forced a full ~40 min kernel rebuild every run.
+          ref: a708a8d14ac324f2520cc2a8421ded1690f2dea0
+          path: pad2-os
+
+      - name: Fetch the pinned kernel source
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^KERNEL_COMMIT=//p' pad2-os/kernel.lock)
+          test -n "$commit"
+          git init -q pad2-linux
+          git -C pad2-linux remote add origin https://github.com/conasg/pad2-linux.git
+          git -C pad2-linux fetch -q --depth 1 --no-tags origin "$commit"
+          git -C pad2-linux checkout -q --detach FETCH_HEAD
+          test "$(git -C pad2-linux rev-parse HEAD)" = "$commit"
+          echo "pad2-linux $commit"
+
+      - name: Install host dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3 dosfstools mtools e2fsprogs device-tree-compiler \
+            cpio kmod xz-utils zstd curl ca-certificates file libdigest-sha-perl \
+            clang lld llvm make bc bison flex libelf-dev libdw-dev libssl-dev dwarves \
+            rsync lz4 zlib1g-dev imagemagick
+          command -v python3 mkfs.vfat mmd mcopy fsck.fat dtc fdtput clang make bc bison flex depmod
+
+      - name: Prepare caihong-kernel-builder image (initramfs builder)
+        run: |
+          set -euo pipefail
+          cat > /tmp/kernel-builder.Dockerfile <<'EOF'
+          FROM debian:trixie
+          # busybox-static, not busybox: Debian's plain busybox is dynamically
+          # linked against glibc, and the initramfs ships no /lib, so /init
+          # died with "No working init found" on the device.
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                busybox-static cpio kmod zstd xz-utils file findutils grep sed gawk && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -t caihong-kernel-builder -f /tmp/kernel-builder.Dockerfile /tmp
+
+      - name: Fetch and unpack the verified blobs bundle
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" --dir artifacts \
+            --pattern 'pad2-blobs.tar' --pattern 'pad2-blobs.tar.sha256' --pattern 'esp-layout.json'
+          ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 )
+          rm -rf pad2-os/blobs
+          mkdir -p pad2-os/blobs
+          tar -xf artifacts/pad2-blobs.tar -C pad2-os/blobs
+          test -f pad2-os/blobs/firmware/csot-ppc100hb1-1.fw
+
+      - name: Add USB Wi-Fi and Bluetooth dongle drivers to the kernel config
+        run: |
+          set -euo pipefail
+          f=pad2-linux/arch/arm64/configs/caihong_defconfig
+          test -f "$f"
+          cat config/usb-dongles.fragment >> "$f"
+          grep -c . "$f"
+          tail -n 4 "$f"
+
+      - name: Quiet harmless display log noise in the msm driver
+        run: |
+          set -euo pipefail
+          # dpu_kms_splash_stop_ctl() logs a DPU_ERROR when the bootloader's
+          # timing engine does not go idle within 200 ms, although the first
+          # commit re-programs the pipeline anyway; dsi_err_worker() logs a
+          # lone DSI FIFO report (0x4) at pr_err. Demote those to debug, keep
+          # pr_err for other DSI error states. The kernel cache key hashes
+          # this script, so editing it rebuilds the kernel.
+          python3 scripts/patch-kernel-logs.py pad2-linux
+          git -C pad2-linux diff --stat
+          python3 scripts/patch-kernel-logs.py pad2-linux
+
+      - name: Restore the cached kernel build
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: pad2-os/out/kernel
+          key: caihong-kernel-v6-${{ hashFiles('pad2-os/kernel.lock', 'pad2-os/scripts/build/build-kernel.sh', 'config/usb-dongles.fragment', 'scripts/patch-kernel-logs.py') }}
+
+      - name: Build the kernel when the cache missed (about 40 minutes)
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          KERNEL_DIR="$GITHUB_WORKSPACE/pad2-linux" \
+          bash pad2-os/scripts/build/build-kernel.sh "$GITHUB_WORKSPACE/pad2-os/out/kernel"
+        working-directory: ${{ github.workspace }}
+
+      - name: Require the cached kernel
+        run: |
+          set -euo pipefail
+          test -s pad2-os/out/kernel/Image
+          test -s pad2-os/out/kernel/sm8650-oneplus-caihong.dtb
+          test -d pad2-os/out/kernel/modroot/lib/modules
+          want=$(sed -n 's/^KERNEL_COMMIT=//p' pad2-os/kernel.lock)
+          test "$(cat pad2-os/out/kernel/kernel-commit)" = "$want"
+          cat pad2-os/out/kernel/kernelrelease
+
+      - name: Show the dongle driver options that really made it into the config
+        run: |
+          set -euo pipefail
+          cfg=pad2-os/out/kernel/config
+          test -f "$cfg"
+          grep -E '^CONFIG_(RTL8XXXU|RTW88|RTW89|MT76|MT7601U|MT7921U|MT7925U|ATH9K_HTC|ATH6KL_USB|CARL9170|R8188EU|RTL8188EU|RTL8192CU|BRCMFMAC|BT_HCIBTUSB|UHID)=' "$cfg" || true
+          echo "--- module count ---"
+          find pad2-os/out/kernel/modroot/lib/modules -name '*.ko*' | wc -l
+
+      - name: Rebuild the panel driver so an inherited panel gets a full init
+        run: |
+          set -euo pipefail
+          # panel_novatek_nt36532 is a module, so this needs one .ko rebuilt,
+          # not a kernel build: the driver takes over the panel state the
+          # bootloader leaves behind and skips the DSC half of its init
+          # sequence, which shows up as noise and bands across the panel until
+          # the panel is power-cycled. scripts/patch-nt36532.py power-cycles it
+          # in prepare() instead, so the first commit after boot is clean.
+          bash scripts/build-panel-module.sh pad2-os/out/kernel
+
+      - name: Keep the stock command line
+        run: |
+          set -euo pipefail
+          # The diagnostics that got us here are gone: earlycon=efifb,
+          # nomodeset, the msm/simpledrm initcall blacklists, ignore_unused and
+          # fbcon=nodefer all existed only to read a crash before userspace ran.
+          # The kernel reaches switch_root now, so boot the real configuration:
+          # msm gets the panel, fbcon follows DRM, cairo-drm comes up.
+          # panic=10 survives only so a panic reboots instead of hanging mute.
+          f=pad2-os/uefi/boot/linux-cmdline.txt
+          sed -i 's/panic=[0-9-]*/panic=10/' "$f"
+          grep -q 'panic=10' "$f" || echo ' panic=10' >> "$f"
+          # Quiet boot: the splash on the framebuffer is the only thing the user
+          # should see, so hide kernel messages and systemd's status lines.
+          sed -i 's/loglevel=[0-9]*/loglevel=1/; s/ quiet//; s/ systemd.show_status=[^ ]*//; s/ fw_devlink=[^ ]*//' "$f"
+          # fbcon=nodefer made the console grab the panel the instant msm
+          # registered its framebuffer, so the boot log painted over the splash
+          # for a second. Removing it was not enough: the deferred takeover
+          # still fires on the first console write and binds fbcon to msm.
+          sed -i 's/ *fbcon=nodefer//' "$f"
+          # fbcon=map:9 points every VT at framebuffer 9, which does not exist.
+          # fbcon therefore never takes the panel over and never paints the VT
+          # buffer (systemd status, initramfs output); /dev/fb0 and DRM are
+          # untouched, so the splash and X own the display from start to finish.
+          sed -i 's/ *fbcon=map:[0-9,]*//' "$f"
+          # fw_devlink=permissive: pmic-glink (the Type-C/PD controller that
+          # owns VBUS and the data-role switch) otherwise fails to link against
+          # a600000.usb at boot, so an OTG hub never gets power.
+          echo ' quiet loglevel=1 systemd.show_status=0 fbcon=map:9 fw_devlink=permissive vt.global_cursor_default=0' >> "$f"
+          tr -d '\n' < "$f"; echo
+
+      - name: Patch the initramfs init to log to the ESP
+        run: python3 scripts/patch-debug-init.py pad2-os
+
+      - name: Build the native Linux files
+        run: |
+          set -euo pipefail
+          export KDIR="$GITHUB_WORKSPACE/pad2-os/out/kernel"
+          export FW="$GITHUB_WORKSPACE/pad2-os/blobs/firmware"
+          export BT_ADDR="$GITHUB_WORKSPACE/pad2-os/blobs/unit/bt_bdaddr"
+          bash pad2-os/uefi/boot/build-linux-files.sh pad2-os/out/boot/linux
+          ls -l pad2-os/out/boot/linux/files
+
+      - name: Bundle Realtek Wi-Fi firmware into the initramfs
+        run: |
+          set -euo pipefail
+          # The initramfs init mounts a tmpfs over /usr/lib/firmware and fills it
+          # from the initramfs /lib/firmware plus the rootfs directory. Shipping
+          # the generic linux-firmware images here lets the in-tree drivers bind
+          # the dongles at the usual ~3 s probe:
+          #   rtlwifi/rtl8192eu_nic.bin -> rtl8xxxu (RTL8192EU)
+          #   rtw88/rtw8812a_fw.bin     -> rtw88_8812au (Tenda U12)
+          #   rtw88/rtw8821a_fw.bin     -> rtw88_8821au (8821AU/8811AU combo)
+          #   rtl_bt/rtl8821a_fw.bin + rtl8821a_config.bin -> btrtl (BT part of 8821AU combo)
+          # Without them the probes fail with -ENOENT and the only matching
+          # drivers left are the out-of-tree 8192eu/88XXau modules, which reset
+          # the tablet once the interface is brought up.
+          files=pad2-os/out/boot/linux/files
+          test -s config/firmware/rtlwifi/rtl8192eu_nic.bin
+          test -s config/firmware/rtw88/rtw8812a_fw.bin
+          test -s config/firmware/rtw88/rtw8821a_fw.bin
+          test -s config/firmware/rtl_bt/rtl8821a_fw.bin
+          test -s config/firmware/rtl_bt/rtl8821a_config.bin
+          rm -rf /tmp/ifw && mkdir -p /tmp/ifw/root
+          gunzip -c "$files/initrd.gz" > /tmp/ifw/initrd.cpio
+          (cd /tmp/ifw/root && cpio -idm --quiet < /tmp/ifw/initrd.cpio)
+          cp -a config/firmware/. /tmp/ifw/root/lib/firmware/
+          ls -l /tmp/ifw/root/lib/firmware/rtlwifi /tmp/ifw/root/lib/firmware/rtw88 /tmp/ifw/root/lib/firmware/rtl_bt
+          (cd /tmp/ifw/root && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --quiet | gzip -9n) > /tmp/ifw/initrd.gz
+          # initrd.gz was written by the docker builder as root; replace it via sudo.
+          sudo mv -f /tmp/ifw/initrd.gz "$files/initrd.gz"
+          ls -l "$files/initrd.gz"
+          rm -rf pad2-os/out/boot/linux/manifest
+          python3 -I pad2-os/uefi/boot/prepare-linux-manifest.py \
+            --files "$files" --output-dir pad2-os/out/boot/linux/manifest
+          cp pad2-os/out/boot/linux/manifest/LINUX.BIN "$files/LINUX.BIN"
+          ( cd "$files" && sha256sum initrd.gz LINUX.BIN )
+
+      - name: Require a statically linked busybox in the initramfs
+        run: |
+          set -euo pipefail
+          # Debian's plain busybox links against glibc and the initramfs has no
+          # /lib, so on the device /init aborted with
+          # "Kernel panic - not syncing: No working init found".
+          rm -rf /tmp/ib && mkdir -p /tmp/ib
+          cd /tmp/ib
+          gunzip -c "$GITHUB_WORKSPACE/pad2-os/out/boot/linux/files/initrd.gz" > /tmp/ib/initrd.cpio
+          cpio -idm --quiet < /tmp/ib/initrd.cpio
+          test -f ./init
+          head -n 1 ./init
+          test -x ./init
+          file ./bin/busybox > /tmp/ib/bb.txt
+          cat /tmp/ib/bb.txt
+          grep -q 'statically linked' /tmp/ib/bb.txt || {
+            echo "FATAL: initramfs busybox needs a dynamic loader"; exit 1; }
+          test -L ./bin/sh
+          echo "initramfs: static busybox ok, $(find . -type f | wc -l) files"
+
+      - name: Build the boot splash and put it on the ESP
+        run: |
+          set -euo pipefail
+          files=pad2-os/out/boot/linux/files
+          test -f config/splash-bg.png
+          # Wallpaper background only: the Kali mark on the sticker art would
+          # be a double logo. Pass config/kali-logo.png as a third argument to
+          # composite it back on top.
+          python3 scripts/make-splash.py config/splash-bg.png "$files/splash.raw"
+          ls -l "$files/splash.raw" "$files/splash-early.raw"
+
+      - name: Fix the ramoops address in pad2.dtb
+        run: |
+          set -euo pipefail
+          # caihong.dts has reg = <0x0a 0xfe5c0000 ...> (0x0afe5c0000), but the
+          # 16 GiB RAM window ends at 0xbffffffff and Android's ramoops lives at
+          # 0x0bfe5c0000. With the wrong address pstore writes elsewhere, so the
+          # panic log would be lost after reset.
+          files=pad2-os/out/boot/linux/files
+          node=/reserved-memory/ramoops_region@afe5c0000
+          fdtput -t x "$files/pad2.dtb" "$node" reg 0x0b 0xfe5c0000 0x00 0x240000
+          # record + console + pmsg must fit the 0x240000 region: the inherited
+          # record-size (0x40000) makes the sum 0x280000, so ramoops probe fails.
+          fdtput -d "$files/pad2.dtb" "$node" record-size || true
+          out=$(fdtget -t x "$files/pad2.dtb" "$node" reg)
+          echo "ramoops reg: $out"
+          test "$out" = "b fe5c0000 0 240000"
+          echo "ramoops props: $(fdtget -l "$files/pad2.dtb" "$node" | tr '\n' ' ')"
+          echo "console-size: $(fdtget -t x "$files/pad2.dtb" "$node" console-size)"
+          echo "pmsg-size: $(fdtget -t x "$files/pad2.dtb" "$node" pmsg-size)"
+          ! fdtget -t x "$files/pad2.dtb" "$node" record-size 2>/dev/null
+          # LINUX.BIN carries per-file SHA-256: regenerate it for the fixed DTB.
+          rm -rf pad2-os/out/boot/linux/manifest
+          python3 -I pad2-os/uefi/boot/prepare-linux-manifest.py \
+            --files "$files" --output-dir pad2-os/out/boot/linux/manifest
+          cp pad2-os/out/boot/linux/manifest/LINUX.BIN "$files/LINUX.BIN"
+          ( cd "$files" && sha256sum Image.efi pad2.dtb initrd.gz cmdline.utf16 LINUX.BIN )
+          echo -n 'pstore config: '
+          grep -E '^CONFIG_(PSTORE|PSTORE_RAM|PSTORE_CONSOLE)=' pad2-os/out/kernel/config | tr '\n' ' ' | tee /tmp/pstore.txt
+          echo
+          grep -q '^CONFIG_PSTORE_RAM=y' pad2-os/out/kernel/config
+          grep -q '^CONFIG_PSTORE_CONSOLE=y' pad2-os/out/kernel/config
+
+      - name: Give the Bluetooth controller its address in the DTB
+        env:
+          BT_BDADDR_INPUT: ${{ inputs.bt_bdaddr }}
+        run: |
+          set -euo pipefail
+          # Without local-bd-address the QCA controller comes up "unconfigured",
+          # BlueZ refuses to power it on and no adapter (nor a Bluetooth menu)
+          # appears. The property is stored least-significant byte first, the
+          # same order the upstream build script uses.
+          #
+          # The address is per-unit, so it is NOT committed to this repository.
+          # Priority: workflow input -> local uncommitted config/bt_bdaddr ->
+          # unit/bt_bdaddr inside pad2-blobs.tar.
+          files=pad2-os/out/boot/linux/files
+          node=/soc@0/geniqup@8c0000/serial@898000/bluetooth
+          addr="${BT_BDADDR_INPUT:-}"
+          if [ -z "$addr" ] && [ -f config/bt_bdaddr ]; then
+            addr=$(tr -d ' \r\n' < config/bt_bdaddr)
+          fi
+          if [ -z "$addr" ] && [ -f pad2-os/blobs/unit/bt_bdaddr ]; then
+            addr=$(tr -d ' \r\n' < pad2-os/blobs/unit/bt_bdaddr)
+          fi
+          if ! printf '%s' "$addr" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+            echo "ERROR: не задан Bluetooth-адрес (нужен AA:BB:CC:DD:EE:FF)." >&2
+            echo "Укажите input bt_bdaddr при запуске workflow или добавьте unit/bt_bdaddr в pad2-blobs.tar." >&2
+            exit 1
+          fi
+          hex=$(echo "$addr" | tr ':' '\n' | tac | tr '\n' ' ')
+          fdtput -t bx "$files/pad2.dtb" "$node" local-bd-address $hex
+          echo "local-bd-address: $(fdtget -t bx "$files/pad2.dtb" "$node" local-bd-address)"
+          # LINUX.BIN carries per-file SHA-256: regenerate it again.
+          rm -rf pad2-os/out/boot/linux/manifest
+          python3 -I pad2-os/uefi/boot/prepare-linux-manifest.py \
+            --files "$files" --output-dir pad2-os/out/boot/linux/manifest
+          cp pad2-os/out/boot/linux/manifest/LINUX.BIN "$files/LINUX.BIN"
+          ( cd "$files" && sha256sum Image.efi pad2.dtb initrd.gz cmdline.utf16 LINUX.BIN )
+
+      - name: Provision the native ESP
+        run: |
+          set -euo pipefail
+          bash scripts/provision-esp-native.sh \
+            --layout artifacts/esp-layout.json \
+            --files pad2-os/out/boot/linux/files \
+            --output pad2-os/out/boot/esp-native.img \
+            --label Kali \
+            --default linux \
+            --managed-entries pad2-os/uefi/boot/managed-entries.py
+
+      - name: Publish esp-native-dbg.img.xz
+        run: |
+          set -euo pipefail
+          cd pad2-os/out/boot
+          sha256sum esp-native.img > SHA256SUMS.native
+          cat SHA256SUMS.native
+          # The ESP is a fixed 512.98 MiB image that is almost entirely empty,
+          # so xz shrinks it to tens of MiB: the laptop then fetches ~10x less.
+          xz -T4 -9 -k -f esp-native.img
+          cp esp-native.img.xz esp-native-dbg.img.xz
+          sha256sum esp-native-dbg.img.xz >> SHA256SUMS.native
+          # Extra out-of-tree modules (rtl8192eu, rtl8812au), always built in
+          # this run; useful for dropping onto a live system without a new ESP.
+          if [ -f "$GITHUB_WORKSPACE/extra-modules.tar.gz" ]; then
+            cp "$GITHUB_WORKSPACE/extra-modules.tar.gz" .
+            sha256sum extra-modules.tar.gz >> SHA256SUMS.native
+          fi
+          cat SHA256SUMS.native
+          ls -l esp-native-dbg.img.xz
+          if [ -f extra-modules.tar.gz ]; then
+            gh release upload pad2-artifacts esp-native-dbg.img.xz extra-modules.tar.gz SHA256SUMS.native \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release upload pad2-artifacts esp-native-dbg.img.xz SHA256SUMS.native \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          {
+            echo '## native ESP'
+            echo ''
+            echo '```'
+            cat SHA256SUMS.native
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

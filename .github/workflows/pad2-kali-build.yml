@@ -1,0 +1,334 @@
+# Build all Kali dual-boot artifacts for OPD2403 (caihong) on a native arm64 runner.
+# Artifacts only. NEVER flashes, erases, shrinks GPT, or touches a tablet.
+#
+# Private inputs come from the pad2-artifacts release (never committed):
+#   pad2-blobs.tar, sda-gpt-primary.img, sda-gpt-backup.img, ssh-public-key.pub
+name: pad2-kali-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      kali_packages:
+        description: Kali packages (comma-separated; pad2-os hardware glue is always added)
+        required: true
+        default: kali-linux-default,kali-desktop-xfce
+      kali_gib:
+        description: Planned size of the `linux` partition in GiB (plan only, not applied)
+        required: true
+        default: "180"
+      kali_rootfs_size:
+        description: Rootfs image size for mmdebstrap (16G fits kali-linux-default + XFCE; grown to 180 GiB on first boot)
+        required: true
+        default: "16G"
+      build_camera:
+        description: Build the camera stack (requires per-unit OTA camera blobs; not yet collected)
+        required: true
+        default: "false"
+      publish_release:
+        description: Publish flashable candidates to the private pad2-artifacts release
+        required: true
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GNOME: "0"
+      DEV: "0"
+      SUSPEND: "1"
+      VDEC: "1"
+      KALI_PACKAGES: ${{ inputs.kali_packages }}
+      INSTALLATION: pad2-kali
+      SIZE: ${{ inputs.kali_rootfs_size }}
+      KALI_GIB: ${{ inputs.kali_gib }}
+      OS_RELEASE: ${{ github.workspace }}/kali-os-release
+    steps:
+      - name: Check out this scaffold
+        uses: actions/checkout@v4
+
+      - name: Check out pad2-os from source
+        uses: actions/checkout@v4
+        with:
+          repository: conasg/pad2-os
+          ref: main
+          path: pad2-os
+
+      - name: Record upstream revisions and pin kernel
+        run: |
+          set -euo pipefail
+          echo "pad2-os $(git -C pad2-os rev-parse HEAD)" | tee upstream-revisions.txt
+          commit=$(sed -n 's/^KERNEL_COMMIT=//p' pad2-os/kernel.lock)
+          test -n "$commit"
+          # Shallow fetch of the pinned commit only: the full kernel history is
+          # several GB and needlessly slow on an ARM runner.
+          git init -q pad2-linux
+          git -C pad2-linux remote add origin https://github.com/conasg/pad2-linux.git
+          git -C pad2-linux fetch -q --depth 1 --no-tags origin "$commit"
+          git -C pad2-linux checkout -q --detach FETCH_HEAD
+          test "$(git -C pad2-linux rev-parse HEAD)" = "$commit"
+          echo "pad2-linux $commit" | tee -a upstream-revisions.txt
+          uname -m
+          nproc
+          df -h / /mnt
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld llvm make bc bison flex libelf-dev libdw-dev libssl-dev dwarves \
+            cpio kmod rsync xz-utils zstd lz4 zlib1g-dev python3 \
+            dosfstools e2fsprogs mtools device-tree-compiler \
+            curl ca-certificates libdigest-sha-perl file
+          command -v clang lld make bc bison flex depmod dtc fdtput mtools mkfs.vfat debugfs
+          if ! sudo apt-get install -y -qq systemd-ukify systemd-boot-efi; then
+            echo "systemd-ukify/systemd-boot-efi missing from Ubuntu; extracting from debian:trixie"
+            mkdir -p tools
+            docker run --rm --platform linux/arm64 -v "$PWD/tools:/o" debian:trixie bash -ec '
+              apt-get update -qq
+              apt-get install -y -qq systemd-ukify systemd-boot-efi >/dev/null
+              cp /usr/lib/systemd/boot/efi/linuxaa64.efi.stub /o/
+              (cp /usr/bin/ukify /o/ 2>/dev/null || cp /usr/lib/systemd/ukify /o/) && chmod +x /o/ukify
+            '
+            ls -l tools
+          fi
+
+      - name: Preflight Kali mirror/keyring/suite (cheap, before the long build)
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 kalilinux/kali-rolling bash -ec '
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq mmdebstrap >/dev/null
+            apt-get install -s -y kali-linux-default kali-desktop-xfce >/tmp/sim.txt 2>&1 || {
+              tail -30 /tmp/sim.txt; exit 1; }
+            grep -E "^Inst kali-desktop-xfce " /tmp/sim.txt
+            R=/tmp/kali-probe; mkdir -p "$R"
+            keyring=()
+            [ -f /usr/share/keyrings/kali-archive-keyring.gpg ] && keyring=(--keyring=/usr/share/keyrings/kali-archive-keyring.gpg)
+            mmdebstrap --variant=minbase --include=kali-archive-keyring,ca-certificates \
+              "${keyring[@]}" kali-rolling "$R" https://kali.download/kali >/tmp/mm.log 2>&1 || {
+              tail -30 /tmp/mm.log; exit 1; }
+            cat "$R/usr/lib/os-release"
+            test "$(chroot "$R" dpkg -l | wc -l)" -gt 20
+            echo "kali-rolling probe: OK"
+          '
+
+      - name: Prepare caihong-kernel-builder image (initramfs builder)
+        run: |
+          set -euo pipefail
+          cat > /tmp/kernel-builder.Dockerfile <<'EOF'
+          FROM debian:trixie
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                busybox cpio kmod zstd xz-utils file findutils grep sed gawk && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build -t caihong-kernel-builder -f /tmp/kernel-builder.Dockerfile /tmp
+
+      - name: Fetch verified private build inputs
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+            --pattern 'pad2-blobs.tar' \
+            --pattern 'pad2-blobs.tar.sha256' \
+            --pattern 'sda-gpt-primary.img' \
+            --pattern 'sda-gpt-backup.img' \
+            --pattern 'ssh-public-key.pub' \
+            --dir artifacts
+          ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 )
+          sha256sum artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img
+          tar -tf artifacts/pad2-blobs.tar > /tmp/blobs.list
+          head -5 /tmp/blobs.list
+          grep -qxF 'unit/stock-boot.img' /tmp/blobs.list
+
+      - name: Populate verified blobs into pad2-os
+        run: |
+          set -euo pipefail
+          rm -rf pad2-os/blobs
+          mkdir -p pad2-os/blobs
+          tar -xf artifacts/pad2-blobs.tar -C pad2-os/blobs
+          test -d pad2-os/blobs/firmware/qcom
+          test -f pad2-os/blobs/firmware/csot-ppc100hb1-1.fw
+          test -f pad2-os/blobs/firmware/qcom/caihong/OnePlus-Pad-2-tplg.bin
+          test -f pad2-os/blobs/unit/aw_cali.bin
+          test -f pad2-os/blobs/unit/stock-boot.img
+          ls -l pad2-os/blobs/unit
+
+      - name: Prepare Kali rootfs patch on disposable checkout
+        run: python3 scripts/adapt-pad2-os-kali.py pad2-os
+
+      - name: Build optional pad2-os packages from source (camera + sensors debs)
+        run: |
+          set -euo pipefail
+          args=(--skip-gnome)
+          if [ "${{ inputs.build_camera }}" != "true" ]; then
+            echo "camera disabled: blobs/camera is not collected yet"
+            args+=(--skip-camera)
+          fi
+          bash pad2-os/scripts/build/build-all.sh "${args[@]}"
+
+      - name: Restore cached kernel build (skips the ~40 min rebuild on retries)
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: pad2-os/out/kernel
+          key: caihong-kernel-${{ hashFiles('pad2-os/kernel.lock', 'pad2-os/scripts/build/build-kernel.sh') }}
+
+      - name: Build pad2-linux kernel + DTB + modules from source
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Absolute OUT: kbuild switches cwd to $BUILD_DIR for modules_install,
+          # so a relative INSTALL_MOD_PATH would install the modules elsewhere.
+          KERNEL_DIR="$GITHUB_WORKSPACE/pad2-linux" \
+          bash pad2-os/scripts/build/build-kernel.sh "$GITHUB_WORKSPACE/pad2-os/out/kernel"
+        working-directory: ${{ github.workspace }}
+
+      - name: Verify kernel artifacts (built or restored)
+        run: |
+          set -euo pipefail
+          test -s pad2-os/out/kernel/Image
+          test -s pad2-os/out/kernel/sm8650-oneplus-caihong.dtb
+          test -d pad2-os/out/kernel/modroot/lib/modules
+          want=$(sed -n 's/^KERNEL_COMMIT=//p' pad2-os/kernel.lock)
+          got=$(cat pad2-os/out/kernel/kernel-commit)
+          test "$got" = "$want"
+          echo "kernelrelease=$(cat pad2-os/out/kernel/kernelrelease)"
+          echo "kernel-commit=$got (cached=${{ steps.kernel-cache.outputs.cache-hit }})"
+          du -sh pad2-os/out/kernel pad2-os/out/kernel/modroot
+
+      - name: Build UEFI Shelf from source
+        run: python3 pad2-os/uefi/build.py --stock pad2-os/blobs/unit/stock-boot.img --force
+        working-directory: ${{ github.workspace }}
+
+      - name: Create Kali os-release metadata (must not claim Debian)
+        run: |
+          cat > kali-os-release <<'EOF'
+          ID=kali
+          ID_LIKE=debian
+          NAME="Kali GNU/Linux"
+          PRETTY_NAME="Kali GNU/Linux Rolling"
+          VERSION_CODENAME=kali-rolling
+          EOF
+
+      - name: Build verified pad2 Kali UKI
+        run: |
+          set -euo pipefail
+          export KDIR="$GITHUB_WORKSPACE/pad2-os/out/kernel"
+          export FW="$GITHUB_WORKSPACE/pad2-os/blobs/firmware"
+          export BT_ADDR="$GITHUB_WORKSPACE/pad2-os/blobs/unit/bt_bdaddr"
+          export OS_RELEASE="$OS_RELEASE"
+          export INSTALLATION=pad2-kali
+          if [ -x tools/ukify ]; then export UKIFY="$PWD/tools/ukify"; fi
+          if [ -f tools/linuxaa64.efi.stub ]; then export STUB="$PWD/tools/linuxaa64.efi.stub"; fi
+          bash pad2-os/scripts/build/build-uki.sh pad2-os/out/boot/uki
+        working-directory: ${{ github.workspace }}
+
+      - name: Build Kali rootfs + pad2-os hardware overlays + modules/firmware
+        run: |
+          set -euo pipefail
+          install -m 755 scripts/kali-rootfs-hook.sh pad2-os/rootfs/kali-rootfs-hook.sh
+          SSH_PUBKEY=${{ github.workspace }}/artifacts/ssh-public-key.pub \
+          MODROOT=${{ github.workspace }}/pad2-os/out/kernel/modroot \
+          FWDIR=${{ github.workspace }}/pad2-os/blobs/firmware \
+          SIZE=${{ inputs.kali_rootfs_size }} \
+          KALI_PACKAGES=${{ inputs.kali_packages }} \
+          ROOTFS_HOOK=/src/rootfs/kali-rootfs-hook.sh \
+          GNOME=0 DEV=0 \
+          bash pad2-os/scripts/build/build-rootfs.sh pad2-os/out/rootfs
+        working-directory: ${{ github.workspace }}
+
+      - name: Validate original sda GPT + plan separate `linux` + `esp` (OFFLINE ONLY)
+        run: |
+          set -euo pipefail
+          mkdir -p pad2-os/out/gpt
+          python3 pad2-os/scripts/install/gpt-linux.py check \
+            artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img
+          python3 pad2-os/scripts/install/gpt-linux.py make \
+            artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img \
+            --gib "$KALI_GIB" --esp-mib 512 -o pad2-os/out/gpt
+
+      - name: Build Kali ESP image (label Kali; no ESP write)
+        run: |
+          set -euo pipefail
+          uki=$(cat pad2-os/out/boot/uki/uki-filename)
+          mkdir -p pad2-os/out/boot
+          bash pad2-os/scripts/install/provision-esp.sh \
+            --layout pad2-os/out/gpt/esp-layout.json \
+            --uki "pad2-os/out/boot/uki/$uki" \
+            --output pad2-os/out/boot/esp.img \
+            --label Kali \
+            --default linux
+        working-directory: ${{ github.workspace }}
+
+      - name: Verify every output before packaging
+        run: |
+          set -euo pipefail
+          test -s pad2-os/out/uefi/shelf/candidate/pad2-uefi-shelf-avb.img
+          test -s "pad2-os/out/boot/uki/$(cat pad2-os/out/boot/uki/uki-filename)"
+          test -s pad2-os/out/rootfs/rootfs.img
+          test -s pad2-os/out/boot/esp.img
+          test -s pad2-os/out/gpt/sda-gpt-primary-new.img
+          test -s pad2-os/out/gpt/sda-gpt-backup-new.img
+          file pad2-os/out/rootfs/rootfs.img pad2-os/out/boot/esp.img
+          # rootfs must be Kali, not Debian (usr-merged: /etc/os-release is a symlink)
+          debugfs -R 'cat /usr/lib/os-release' pad2-os/out/rootfs/rootfs.img 2>/dev/null | tee /tmp/rootfs-os-release
+          grep -q '^ID=kali$' /tmp/rootfs-os-release
+          grep -q 'kali-rolling' /tmp/rootfs-os-release
+          # the desktop user and autologin must exist in the image
+          debugfs -R 'cat /etc/passwd' pad2-os/out/rootfs/rootfs.img 2>/dev/null > /tmp/rootfs-passwd
+          grep -q '^kali:' /tmp/rootfs-passwd
+          debugfs -R 'cat /etc/hostname' pad2-os/out/rootfs/rootfs.img 2>/dev/null > /tmp/rootfs-hostname
+          grep -qx 'caihong' /tmp/rootfs-hostname
+          # UKI must carry .linux/.initrd/.dtb/.cmdline/.osrel
+          python3 scripts/verify-uki-sections.py \
+            "pad2-os/out/boot/uki/$(cat pad2-os/out/boot/uki/uki-filename)"
+          sha256sum pad2-os/out/uefi/shelf/candidate/pad2-uefi-shelf-avb.img \
+                    pad2-os/out/boot/esp.img \
+                    pad2-os/out/gpt/sda-gpt-primary-new.img \
+                    pad2-os/out/gpt/sda-gpt-backup-new.img
+          zstd -T0 -3 -q -f pad2-os/out/rootfs/rootfs.img -o pad2-os/out/rootfs/rootfs.img.zst
+          ls -lh pad2-os/out/rootfs/rootfs.img* pad2-os/out/boot/esp.img
+
+      - name: Upload build artifacts (not a flash approval)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pad2-kali-arm64-${{ github.run_id }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            pad2-os/out/uefi/shelf/candidate/pad2-uefi-shelf-avb.img
+            pad2-os/out/uefi/shelf/build-manifest.json
+            pad2-os/out/boot/uki/**
+            pad2-os/out/rootfs/rootfs.img.zst
+            pad2-os/out/boot/esp.img
+            pad2-os/out/gpt/sda-gpt-primary-new.img
+            pad2-os/out/gpt/sda-gpt-backup-new.img
+            pad2-os/out/gpt/esp-layout.json
+            pad2-os/out/kernel/SHA256SUMS
+            pad2-os/out/kernel/kernelrelease
+            upstream-revisions.txt
+
+      - name: Publish flashable candidates to private release
+        if: ${{ inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          cd pad2-os/out
+          uki=$(cat boot/uki/uki-filename)
+          sha256sum uefi/shelf/candidate/pad2-uefi-shelf-avb.img boot/esp.img \
+                    "boot/uki/$uki" gpt/sda-gpt-primary-new.img gpt/sda-gpt-backup-new.img \
+                    gpt/esp-layout.json > SHA256SUMS
+          gh release upload pad2-artifacts \
+            uefi/shelf/candidate/pad2-uefi-shelf-avb.img \
+            boot/esp.img \
+            "boot/uki/$uki" \
+            gpt/sda-gpt-primary-new.img \
+            gpt/sda-gpt-backup-new.img \
+            gpt/esp-layout.json \
+            SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
