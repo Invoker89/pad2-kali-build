@@ -78,13 +78,57 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" --dir artifacts \
-            --pattern 'pad2-blobs.tar' --pattern 'pad2-blobs.tar.sha256' --pattern 'esp-layout.json'
-          ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 )
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: релиз pad2-artifacts не найден. Создайте релиз с тегом pad2-artifacts в вашей приватной копии и загрузите туда входные файлы (см. README)."
+            exit 1
+          fi
+          if ! gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" --dir artifacts \
+            --pattern 'pad2-blobs.tar' --pattern 'pad2-blobs.tar.sha256' --pattern 'esp-layout.json'; then
+            echo "ERROR: не удалось скачать pad2-blobs.tar / pad2-blobs.tar.sha256 / esp-layout.json из релиза pad2-artifacts. Сначала выполните workflow pad2-kali-build (он публикует esp-layout.json) и pad2-kali-blobs-prepare (или загрузите pad2-blobs.tar вручную)."
+            exit 1
+          fi
+          for f in pad2-blobs.tar pad2-blobs.tar.sha256 esp-layout.json; do
+            if [ ! -s "artifacts/$f" ]; then
+              echo "ERROR: файл artifacts/$f отсутствует или пуст. Проверьте состав релиза pad2-artifacts."
+              exit 1
+            fi
+          done
+          if ! ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 ); then
+            echo "ERROR: sha256 pad2-blobs.tar не совпадает с pad2-blobs.tar.sha256."
+            exit 1
+          fi
+          if ! python3 -c "import json; json.load(open('artifacts/esp-layout.json'))" 2>/dev/null; then
+            echo "ERROR: artifacts/esp-layout.json повреждён или не является JSON (его публикует workflow pad2-kali-build)."
+            exit 1
+          fi
           rm -rf pad2-os/blobs
           mkdir -p pad2-os/blobs
           tar -xf artifacts/pad2-blobs.tar -C pad2-os/blobs
-          test -f pad2-os/blobs/firmware/csot-ppc100hb1-1.fw
+          test -s pad2-os/blobs/firmware/csot-ppc100hb1-1.fw
+          test -s pad2-os/blobs/unit/stock-boot.img
+
+      - name: Validate per-unit inputs (Bluetooth address)
+        env:
+          BT_BDADDR_INPUT: ${{ inputs.bt_bdaddr }}
+        run: |
+          set -euo pipefail
+          addr="${BT_BDADDR_INPUT:-}"
+          src="workflow input bt_bdaddr"
+          if [ -z "$addr" ] && [ -f config/bt_bdaddr ]; then
+            addr=$(tr -d ' \r\n' < config/bt_bdaddr)
+            src="local config/bt_bdaddr"
+          fi
+          if [ -z "$addr" ] && [ -f pad2-os/blobs/unit/bt_bdaddr ]; then
+            addr=$(tr -d ' \r\n' < pad2-os/blobs/unit/bt_bdaddr)
+            src="unit/bt_bdaddr from pad2-blobs.tar"
+          fi
+          addr=$(printf '%s' "$addr" | tr -d ' \r\n')
+          if ! printf '%s' "$addr" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+            echo "::error::Bluetooth-адрес не задан или неверного формата (нужен AA:BB:CC:DD:EE:FF). Укажите input bt_bdaddr при запуске workflow или добавьте unit/bt_bdaddr в pad2-blobs.tar."
+            exit 1
+          fi
+          printf '%s' "$addr" > "$RUNNER_TEMP/bt_bdaddr"
+          echo "Bluetooth address OK (source: $src)"
 
       - name: Add USB Wi-Fi and Bluetooth dongle drivers to the kernel config
         run: |
@@ -295,8 +339,6 @@ jobs:
           grep -q '^CONFIG_PSTORE_CONSOLE=y' pad2-os/out/kernel/config
 
       - name: Give the Bluetooth controller its address in the DTB
-        env:
-          BT_BDADDR_INPUT: ${{ inputs.bt_bdaddr }}
         run: |
           set -euo pipefail
           # Without local-bd-address the QCA controller comes up "unconfigured",
@@ -304,23 +346,12 @@ jobs:
           # appears. The property is stored least-significant byte first, the
           # same order the upstream build script uses.
           #
-          # The address is per-unit, so it is NOT committed to this repository.
-          # Priority: workflow input -> local uncommitted config/bt_bdaddr ->
-          # unit/bt_bdaddr inside pad2-blobs.tar.
+          # The address is validated early in "Validate per-unit inputs" and
+          # stored in $RUNNER_TEMP/bt_bdaddr (never committed to the repo).
           files=pad2-os/out/boot/linux/files
           node=/soc@0/geniqup@8c0000/serial@898000/bluetooth
-          addr="${BT_BDADDR_INPUT:-}"
-          if [ -z "$addr" ] && [ -f config/bt_bdaddr ]; then
-            addr=$(tr -d ' \r\n' < config/bt_bdaddr)
-          fi
-          if [ -z "$addr" ] && [ -f pad2-os/blobs/unit/bt_bdaddr ]; then
-            addr=$(tr -d ' \r\n' < pad2-os/blobs/unit/bt_bdaddr)
-          fi
-          if ! printf '%s' "$addr" | grep -qE '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
-            echo "ERROR: не задан Bluetooth-адрес (нужен AA:BB:CC:DD:EE:FF)." >&2
-            echo "Укажите input bt_bdaddr при запуске workflow или добавьте unit/bt_bdaddr в pad2-blobs.tar." >&2
-            exit 1
-          fi
+          addr=$(cat "$RUNNER_TEMP/bt_bdaddr")
+          test -n "$addr"
           hex=$(echo "$addr" | tr ':' '\n' | tac | tr '\n' ' ')
           fdtput -t bx "$files/pad2.dtb" "$node" local-bd-address $hex
           echo "local-bd-address: $(fdtget -t bx "$files/pad2.dtb" "$node" local-bd-address)"
@@ -353,21 +384,16 @@ jobs:
           xz -T4 -9 -k -f esp-native.img
           cp esp-native.img.xz esp-native-dbg.img.xz
           sha256sum esp-native-dbg.img.xz >> SHA256SUMS.native
-          # Extra out-of-tree modules (rtl8192eu, rtl8812au), always built in
-          # this run; useful for dropping onto a live system without a new ESP.
-          if [ -f "$GITHUB_WORKSPACE/extra-modules.tar.gz" ]; then
-            cp "$GITHUB_WORKSPACE/extra-modules.tar.gz" .
-            sha256sum extra-modules.tar.gz >> SHA256SUMS.native
-          fi
           cat SHA256SUMS.native
           ls -l esp-native-dbg.img.xz
-          if [ -f extra-modules.tar.gz ]; then
-            gh release upload pad2-artifacts esp-native-dbg.img.xz extra-modules.tar.gz SHA256SUMS.native \
-              --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release upload pad2-artifacts esp-native-dbg.img.xz SHA256SUMS.native \
-              --repo "$GITHUB_REPOSITORY" --clobber
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+              --title "pad2-artifacts" \
+              --notes "Private per-unit inputs and build artifacts. Do not publish." \
+              --prerelease
           fi
+          gh release upload pad2-artifacts esp-native-dbg.img.xz SHA256SUMS.native \
+            --repo "$GITHUB_REPOSITORY" --clobber
           {
             echo '## native ESP'
             echo ''

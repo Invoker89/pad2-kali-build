@@ -1,25 +1,37 @@
-# Assemble pad2-blobs.tar for OPD2403 (caihong) on a native arm64 runner.
+# Assemble pad2-blobs.tar (and extract the sda GPT dumps) for OPD2403 (caihong)
+# on a native arm64 runner using upstream conasg/pad2-os extract-blobs.sh.
 #
-# Inputs are private release assets (tag: pad2-artifacts), never committed:
-#   pad2-blobs-inputs.tar.xz - verified backup slices + pre-extracted ODM/VENDOR
-#                              payload from the live dm-verity mounts
-# The stock 7.2 GiB OTA is NOT uploaded; see scripts/make-pad2-blobs.sh for the
-# single documented difference from upstream extract-blobs.sh.
+# Inputs are PRIVATE release assets of YOUR private copy of this repository
+# (tag: pad2-artifacts), never committed and never uploaded to a public repo:
+#   pad2-backup.tar            - tar of the pad2-backup/ directory from
+#                                scripts/extract/backup_partitions.sh +
+#                                collect_inventory.sh (or .part-* split parts)
+#   OTA.zip                    - matching stock OxygenOS full OTA zip
+#                                (or OTA.zip.part-* split parts, or set ota_url)
 #
-# Output: pad2-blobs.tar (+ sha256, file manifest) as a workflow artifact and,
-# optionally, as a private release asset for pad2-kali-build.
+# Output (workflow artifact + private pad2-artifacts release):
+#   pad2-blobs.tar, pad2-blobs.tar.sha256, pad2-blobs-files.sha256,
+#   sda-gpt-primary.img, sda-gpt-backup.img
 name: pad2-kali-blobs-prepare
 
 on:
   workflow_dispatch:
     inputs:
       skip_sensors:
-        description: Pass --skip-sensors (not recommended)
-        required: true
+        description: "Пропустить сенсоры (--skip-sensors), не рекомендуется"
+        required: false
         default: "false"
+      wlan_mac:
+        description: "Ваш WLAN MAC (xx:xx:xx:xx:xx:xx), необязательно"
+        required: false
+        default: ""
+      ota_url:
+        description: "Прямая ссылка на OTA.zip (если OTA не загружен в релиз как OTA.zip / OTA.zip.part-*)"
+        required: false
+        default: ""
       publish_release:
-        description: Publish pad2-blobs.tar to the private pad2-artifacts release
-        required: true
+        description: "Опубликовать pad2-blobs.tar и GPT-дампы в приватный релиз pad2-artifacts"
+        required: false
         default: "true"
 
 permissions:
@@ -28,135 +40,141 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      INPUT_ASSET: pad2-blobs-inputs.tar.xz
+      SKIP_SENSORS: ${{ inputs.skip_sensors }}
+      WLAN_MAC: ${{ inputs.wlan_mac }}
+      OTA_URL: ${{ inputs.ota_url }}
     steps:
-      - name: Check out this scaffold
+      - name: Check out this repository
         uses: actions/checkout@v4
 
-      - name: Check out pad2-os from source
+      - name: Check out pad2-os from source (pinned)
         uses: actions/checkout@v4
         with:
           repository: conasg/pad2-os
-          ref: main
+          ref: a708a8d14ac324f2520cc2a8421ded1690f2dea0
           path: pad2-os
 
-      - name: Record upstream revisions
+      - name: Record upstream revision
         run: |
           set -euo pipefail
           echo "pad2-os $(git -C pad2-os rev-parse HEAD)" | tee upstream-revisions.txt
-          uname -m
-          docker version --format '{{.Server.Arch}} {{.Server.Version}}'
 
-      - name: Install host tools
+      - name: Install host dependencies
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq device-tree-compiler e2fsprogs curl ca-certificates xz-utils
-          command -v dtc fdtget debugfs curl sha256sum
+          sudo apt-get install -y -qq python3 device-tree-compiler curl ca-certificates xz-utils e2fsprogs dosfstools
+          command -v python3 dtc fdtget curl docker sha256sum
 
-      - name: Fetch verified private inputs from release
+      - name: Fetch private per-unit inputs from release
         run: |
           set -euo pipefail
-          mkdir -p artifacts inputs
-          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
-            --pattern "$INPUT_ASSET" --dir artifacts
-          sha256sum artifacts/"$INPUT_ASSET" | tee artifacts/inputs.sha256
-          tar -xJf artifacts/"$INPUT_ASSET" -C inputs
-          test -d inputs/partitions
-          test -d inputs/inventory/firmware
-          test -d inputs/extra/wifi
-          find inputs -maxdepth 2 -type d | sort
-
-      - name: Verify every non-reconstructable input before use
-        run: |
-          set -euo pipefail
-          cd inputs
-          fail=0
-          chk() { # path expected_sha256
-            if [ ! -s "$1" ]; then echo "MISSING $1"; fail=1; return; fi
-            got=$(sha256sum "$1" | cut -d' ' -f1)
-            if [ -n "${2:-}" ] && [ "$got" != "$2" ]; then
-              echo "SHA MISMATCH $1 got=$got want=$2"; fail=1
-            else
-              echo "OK  $1  $got"
+          mkdir -p artifacts inputs/backup out
+          dl_dir=$(mktemp -d)
+          trap 'rm -rf "$dl_dir"' EXIT
+          fetch_asset() {
+            local name=$1
+            rm -rf "$dl_dir" && mkdir -p "$dl_dir"
+            if gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+                 --pattern "$name" --dir "$dl_dir" >/dev/null 2>&1 && [ -s "$dl_dir/$name" ]; then
+              mv "$dl_dir/$name" "artifacts/$name"
+              return 0
             fi
+            rm -rf "$dl_dir" && mkdir -p "$dl_dir"
+            if gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+                 --pattern "$name.part-*" --dir "$dl_dir" >/dev/null 2>&1 \
+               && compgen -G "$dl_dir/$name.part-*" >/dev/null; then
+              cat "$dl_dir/$name".part-* > "artifacts/$name"
+              return 0
+            fi
+            rm -rf "$dl_dir" && mkdir -p "$dl_dir"
+            return 1
           }
-          chk inventory/devicetree/live.dtb f2099a6ba808fb1e90a6f7417fd6b78f3bba6fee38d3d73d72a1440b508c2002
-          chk inventory/firmware/vendor_firmware/CAMERA_ICP.mbn 8bd06fe9fa18b4d6f19abe4bca5e2e822d7b81d8d19daf505c21ea5aa214a91c
-          chk inventory/firmware/vendor_firmware/vpu33_4v.mbn ba9cdec5b4e2e3a911f439a22f58b5d147ba02e4b65525f19b1a1b448aded8bd
-          chk inventory/firmware/vendor_dsp/adsp/sns_tppe.so
-          chk inventory/firmware/vendor_firmware_mnt/image/adsp.mdt
-          chk inventory/firmware/vendor_firmware_mnt/image/cdsp.mdt
-          chk inventory/firmware/vendor_firmware_mnt/image/kiwi/amss20.bin
-          chk inventory/firmware/vendor_firmware_mnt/image/kiwi/phy_ucode20.elf
-          chk inventory/firmware/vendor_bt_firmware/image/hmtbtfw20.tlv
-          chk inventory/firmware/odm_firmware/aw882xx_acf.bin
-          chk inventory/system/soc0.txt
-          chk inventory/system/getprop.txt
-          chk partitions/persist.img
-          chk partitions/boot_a.img
-          chk extra/wifi/bdwlan.elf
-          chk extra/wifi/regdb.bin
-          chk extra/odm/etc/sensor/config/json_list
-          chk extra/vendor/etc/sensors/config/json.lst
-          chk extra/vendor/etc/sensors/sns_reg_config
-          for k in hw_platform platform_subtype platform_subtype_id platform_version; do
-            grep -q "^$k: " inventory/system/soc0.txt || { echo "soc0 missing $k"; fail=1; }
-          done
-          if [ "$fail" = 1 ]; then echo "ABORT: input verification failed"; exit 1; fi
-
-      - name: Assemble blobs (mirrors upstream extract-blobs.sh)
-        run: |
-          set -euo pipefail
-          extra=()
-          if [ "${{ inputs.skip_sensors }}" = "true" ]; then extra+=(--skip-sensors); fi
-          bash scripts/make-pad2-blobs.sh \
-            --backup inputs \
-            --extra inputs/extra \
-            --pad2os pad2-os \
-            --out out \
-            "${extra[@]}"
-
-      - name: Verify pad2-blobs.tar structure and identity
-        run: |
-          set -euo pipefail
-          cd out
-          sha256sum -c pad2-blobs.tar.sha256
-          tar -tf pad2-blobs.tar > /tmp/tar.list
-          fail=0
-          req() { grep -qxF "$1" /tmp/tar.list || { echo "MISSING IN TAR: $1"; fail=1; }; }
-          req firmware/csot-ppc100hb1-1.fw
-          req firmware/qcom/sm8650/CAMERA_ICP.mbn
-          req firmware/qcom/sm8650/oneplus/caihong/aw882xx_acf.bin
-          req firmware/qcom/caihong/OnePlus-Pad-2-tplg.bin
-          req firmware/ath12k/WCN7850/hw2.0/amss.bin
-          req firmware/ath12k/WCN7850/hw2.0/m3.bin
-          req firmware/ath12k/WCN7850/hw2.0/board-2.bin
-          req firmware/qca/hmtbtfw20.tlv
-          req firmware/updates/qcom/vpu/vpu33_p4.mbn
-          req unit/stock-boot.img
-          req unit/aw_cali.bin
-          if [ "${{ inputs.skip_sensors }}" != "true" ]; then
-            req sensors/vendor/dsp/adsp/sns_tppe.so
-            req sensors/vendor/etc/sensors/socinfo/hw_platform
-            req sensors/vendor/etc/sensors/sns_reg_config
-            req unit/sensors/registry/sns_reg_version
-            req unit/sensors/registry/parsed_file_list.csv
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: релиз pad2-artifacts не найден. Создайте релиз с тегом pad2-artifacts в вашей приватной копии и загрузите туда pad2-backup.tar (или .part-*) и OTA.zip.part-* (см. README)."
+            exit 1
           fi
-          # sanity: only the unit stock boot may be an .img; no OTA/raw backup material
+          if ! fetch_asset pad2-backup.tar; then
+            echo "ERROR: в релизе pad2-artifacts нет pad2-backup.tar (или pad2-backup.tar.part-*). Соберите его из папки pad2-backup: tar -C <родитель> -cf pad2-backup.tar pad2-backup"
+            exit 1
+          fi
+          tar -xf artifacts/pad2-backup.tar -C inputs/backup
+          rm -f artifacts/pad2-backup.tar
+          pimg=$(find inputs/backup -path '*/partitions/persist.img' -print -quit)
+          if [ -z "$pimg" ]; then
+            echo "ERROR: в pad2-backup.tar нет partitions/persist.img (нужен архив папки pad2-backup от backup_partitions.sh)."
+            exit 1
+          fi
+          BACKUP=$(cd "$(dirname "$(dirname "$pimg")")" && pwd)
+          echo "BACKUP=$BACKUP" >> "$GITHUB_ENV"
+          test -d "$BACKUP/gpt"
+          test -s "$BACKUP/gpt/sda-gpt-primary.img"
+          test -s "$BACKUP/gpt/sda-gpt-backup.img"
+          if [ ! -f "$BACKUP/partitions/boot_a.img" ] && [ ! -f "$BACKUP/partitions/boot_b.img" ]; then
+            echo "ERROR: в pad2-backup.tar нет partitions/boot_a.img или boot_b.img (нужен оригинальный boot для Shelf)."
+            exit 1
+          fi
+          test -d "$BACKUP/inventory/firmware"
+          test -s "$BACKUP/inventory/system/soc0.txt"
+          test -s "$BACKUP/inventory/system/getprop.txt"
+          echo "== verify backup SHA256SUMS =="
+          ( cd "$BACKUP/partitions" && sha256sum -c --quiet SHA256SUMS )
+          if [ -f "$BACKUP/gpt/SHA256SUMS" ]; then
+            ( cd "$BACKUP/gpt" && sha256sum -c --quiet SHA256SUMS )
+          fi
+          if [ -n "${OTA_URL:-}" ]; then
+            echo "== download OTA from ota_url =="
+            curl -fL --retry 3 --retry-delay 5 -o artifacts/OTA.zip "$OTA_URL"
+          elif ! fetch_asset OTA.zip; then
+            echo "ERROR: OTA.zip не найден в релизе pad2-artifacts (ни OTA.zip, ни OTA.zip.part-*). Загрузите OTA частями (split -b 1900M -d -a 2 OTA.zip OTA.zip.part-) в релиз или укажите параметр ota_url."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile('artifacts/OTA.zip')
+          assert 'payload.bin' in z.namelist(), 'payload.bin not found in OTA.zip'
+          print('OTA.zip: payload.bin found')
+          PY
+          ls -lh artifacts/OTA.zip
+
+      - name: Extract blobs using upstream extract-blobs.sh
+        run: |
+          set -euo pipefail
+          args=(--backup "$BACKUP" --ota artifacts/OTA.zip)
+          if [ -n "${WLAN_MAC:-}" ]; then args+=(--wlan-mac "$WLAN_MAC"); fi
+          if [ "${SKIP_SENSORS:-false}" = "true" ]; then args+=(--skip-sensors); fi
+          bash pad2-os/scripts/extract/extract-blobs.sh "${args[@]}"
+          test -s pad2-os/blobs/firmware/csot-ppc100hb1-1.fw
+          test -s pad2-os/blobs/unit/stock-boot.img
+          test -s pad2-os/blobs/unit/aw_cali.bin
+          ls -lh pad2-os/blobs/unit
+
+      - name: Pack pad2-blobs.tar and copy GPT dumps
+        run: |
+          set -euo pipefail
+          items=(firmware unit)
+          if [ -d pad2-os/blobs/sensors ]; then
+            items=(firmware sensors unit)
+          else
+            echo "note: sensors/ отсутствует (--skip-sensors)"
+          fi
+          tar -C pad2-os/blobs -cf out/pad2-blobs.tar "${items[@]}"
+          ( cd out && sha256sum pad2-blobs.tar > pad2-blobs.tar.sha256 )
+          ( cd pad2-os/blobs && find "${items[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$GITHUB_WORKSPACE/out/pad2-blobs-files.sha256" )
+          cp "$BACKUP/gpt/sda-gpt-primary.img" "$BACKUP/gpt/sda-gpt-backup.img" out/
+          tar -tf out/pad2-blobs.tar > /tmp/tar.list
+          grep -qxF 'unit/stock-boot.img' /tmp/tar.list
+          grep -qxF 'unit/aw_cali.bin' /tmp/tar.list
+          grep -qxF 'firmware/csot-ppc100hb1-1.fw' /tmp/tar.list
           if grep -E '\.img$' /tmp/tar.list | grep -vqF 'unit/stock-boot.img'; then
-            echo "unexpected .img payloads in tar"; fail=1
+            echo "ERROR: в pad2-blobs.tar найден лишний .img (разрешён только unit/stock-boot.img)"
+            exit 1
           fi
-          test "$(find . -name '*.deb' -o -name '*.zip' | wc -l)" = 0
-          echo "--- file counts ---"
-          wc -l < /tmp/tar.list
-          echo "--- sizes ---"
-          ls -l pad2-blobs.tar
-          cat pad2-blobs.tar.sha256
-          if [ "$fail" = 1 ]; then exit 1; fi
+          cat out/pad2-blobs.tar.sha256
+          ls -lh out
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -167,11 +185,23 @@ jobs:
           path: |
             out/pad2-blobs.tar
             out/pad2-blobs.tar.sha256
-            out/pad2-blobs.tar.list
             out/pad2-blobs-files.sha256
+            out/sda-gpt-primary.img
+            out/sda-gpt-backup.img
             upstream-revisions.txt
 
-      - name: Publish pad2-blobs.tar to private release
+      - name: Ensure private release exists
+        if: ${{ inputs.publish_release == 'true' }}
+        run: |
+          set -euo pipefail
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+              --title "pad2-artifacts" \
+              --notes "Private per-unit inputs and build artifacts. Do not publish." \
+              --prerelease
+          fi
+
+      - name: Publish pad2-blobs.tar and GPT dumps to private release
         if: ${{ inputs.publish_release == 'true' }}
         run: |
           set -euo pipefail
@@ -179,5 +209,7 @@ jobs:
             out/pad2-blobs.tar \
             out/pad2-blobs.tar.sha256 \
             out/pad2-blobs-files.sha256 \
+            out/sda-gpt-primary.img \
+            out/sda-gpt-backup.img \
             upstream-revisions.txt \
             --repo "$GITHUB_REPOSITORY" --clobber

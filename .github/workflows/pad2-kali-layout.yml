@@ -168,6 +168,12 @@ jobs:
           pathlib.Path('SHA256SUMS').write_text(text)
           print(text, end='')
           PY
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+              --title "pad2-artifacts" \
+              --notes "Private per-unit inputs and build artifacts. Do not publish." \
+              --prerelease
+          fi
           gh release upload pad2-artifacts \
             out/gpt/sda-gpt-primary-new.img \
             out/gpt/sda-gpt-backup-new.img \

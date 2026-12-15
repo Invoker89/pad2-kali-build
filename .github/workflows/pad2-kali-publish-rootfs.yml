@@ -65,6 +65,12 @@ jobs:
       - name: Publish parts to the private release
         run: |
           set -euo pipefail
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+              --title "pad2-artifacts" \
+              --notes "Private per-unit inputs and build artifacts. Do not publish." \
+              --prerelease
+          fi
           gh release upload pad2-artifacts \
             rootfs.img.zst.part-* \
             rootfs.img.zst.sha256 \

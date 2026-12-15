@@ -82,7 +82,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             clang lld llvm make bc bison flex libelf-dev libdw-dev libssl-dev dwarves \
-            cpio kmod rsync xz-utils zstd lz4 zlib1g-dev python3 \
+            cpio kmod rsync xz-utils zstd lz4 zlib1g-dev python3 openssh-client \
             dosfstools e2fsprogs mtools device-tree-compiler \
             curl ca-certificates libdigest-sha-perl file
           command -v clang lld make bc bison flex depmod dtc fdtput mtools mkfs.vfat debugfs
@@ -133,14 +133,34 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "ERROR: релиз pad2-artifacts не найден. Создайте в вашей приватной копии релиз с тегом pad2-artifacts и загрузите туда входные файлы (см. README)."
+            exit 1
+          fi
+          if ! gh release download pad2-artifacts --repo "$GITHUB_REPOSITORY" \
             --pattern 'pad2-blobs.tar' \
             --pattern 'pad2-blobs.tar.sha256' \
             --pattern 'sda-gpt-primary.img' \
             --pattern 'sda-gpt-backup.img' \
             --pattern 'ssh-public-key.pub' \
-            --dir artifacts
-          ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 )
+            --dir artifacts; then
+            echo "ERROR: не удалось скачать входные файлы из релиза pad2-artifacts. Нужны: pad2-blobs.tar, pad2-blobs.tar.sha256, sda-gpt-primary.img, sda-gpt-backup.img, ssh-public-key.pub (их можно получить workflow pad2-kali-blobs-prepare + свой SSH-ключ)."
+            exit 1
+          fi
+          for f in pad2-blobs.tar pad2-blobs.tar.sha256 sda-gpt-primary.img sda-gpt-backup.img ssh-public-key.pub; do
+            if [ ! -s "artifacts/$f" ]; then
+              echo "ERROR: файл artifacts/$f отсутствует или пуст. Проверьте состав релиза pad2-artifacts."
+              exit 1
+            fi
+          done
+          if ! ( cd artifacts && sha256sum -c pad2-blobs.tar.sha256 ); then
+            echo "ERROR: sha256 pad2-blobs.tar не совпадает с pad2-blobs.tar.sha256."
+            exit 1
+          fi
+          if ! ssh-keygen -l -f artifacts/ssh-public-key.pub >/dev/null 2>&1; then
+            echo "ERROR: artifacts/ssh-public-key.pub не похож на публичный SSH-ключ (нужен .pub, например ed25519)."
+            exit 1
+          fi
           sha256sum artifacts/sda-gpt-primary.img artifacts/sda-gpt-backup.img
           tar -tf artifacts/pad2-blobs.tar > /tmp/blobs.list
           head -5 /tmp/blobs.list
@@ -323,6 +343,12 @@ jobs:
           sha256sum uefi/shelf/candidate/pad2-uefi-shelf-avb.img boot/esp.img \
                     "boot/uki/$uki" gpt/sda-gpt-primary-new.img gpt/sda-gpt-backup-new.img \
                     gpt/esp-layout.json > SHA256SUMS
+          if ! gh release view pad2-artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create pad2-artifacts --repo "$GITHUB_REPOSITORY" \
+              --title "pad2-artifacts" \
+              --notes "Private per-unit inputs and build artifacts. Do not publish." \
+              --prerelease
+          fi
           gh release upload pad2-artifacts \
             uefi/shelf/candidate/pad2-uefi-shelf-avb.img \
             boot/esp.img \
