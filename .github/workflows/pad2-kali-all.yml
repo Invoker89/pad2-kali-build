@@ -47,8 +47,8 @@ jobs:
       kali_gib: ${{ inputs.kali_gib }}
       kali_rootfs_size: ${{ inputs.kali_rootfs_size }}
       kali_mirror: ${{ inputs.kali_mirror }}
-      build_camera: "false"
-      publish_release: "true"
+      build_camera: ${{ 'false' }}
+      publish_release: ${{ 'true' }}
     secrets: inherit
 
   native-esp:
