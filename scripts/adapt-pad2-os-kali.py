@@ -13,9 +13,10 @@ KALI_MMDEBSTRAP = r'''KALI_PACKAGES=${KALI_PACKAGES:-kali-linux-default,kali-des
 KALI_PKGS="$PKGS,$KALI_PACKAGES,kali-archive-keyring"
 KALI_KEYRING=()
 [ -f /usr/share/keyrings/kali-archive-keyring.gpg ] && KALI_KEYRING=(--keyring=/usr/share/keyrings/kali-archive-keyring.gpg)
+KALI_MIRROR=${KALI_MIRROR:-https://kali.download/kali}
 
 mmdebstrap --variant=minbase --include="$KALI_PKGS" --components=main,contrib,non-free,non-free-firmware "${KALI_KEYRING[@]}" "${HOOK[@]}" kali-rolling "$R" \
-  https://kali.download/kali'''
+  "$KALI_MIRROR"'''
 
 DEBIAN_MMDEBSTRAP = r'''mmdebstrap --variant=minbase --include="$PKGS" --components=main,non-free-firmware "${HOOK[@]}" trixie "$R" \
   http://deb.debian.org/debian "deb http://security.debian.org/debian-security trixie-security main non-free-firmware"'''
@@ -74,8 +75,9 @@ def main() -> int:
         '  -e "SUSPEND=${SUSPEND:-1}" \\\n',
         '  -e "SUSPEND=${SUSPEND:-1}" \\\n'
         '  -e "KALI_PACKAGES=${KALI_PACKAGES:-kali-linux-default,kali-desktop-xfce}" \\\n'
+        '  -e "KALI_MIRROR=${KALI_MIRROR:-https://kali.download/kali}" \\\n'
         '  -e "ROOTFS_HOOK=${ROOTFS_HOOK:-}" \\\n',
-        f"{outer} KALI_PACKAGES/ROOTFS_HOOK passthrough",
+        f"{outer} KALI_PACKAGES/KALI_MIRROR/ROOTFS_HOOK passthrough",
     )
     outer.write_text(outer_text)
     return 0

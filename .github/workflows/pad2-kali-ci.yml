@@ -1,0 +1,45 @@
+# Fast static checks for the public build kit: workflow syntax, shell syntax,
+# Python compilation and offline tests of the rootfs hook and input helper.
+# Runs on ubuntu-latest (x64); does not build kernel/rootfs and uses no per-unit data.
+name: pad2-kali-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Lint GitHub Actions workflows
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:latest -shellcheck= -color
+
+      - name: Shell syntax + shellcheck (errors only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          for f in scripts/*.sh tools/*.sh tests/*.sh; do
+            bash -n "$f"
+          done
+          shellcheck -S error scripts/*.sh tools/*.sh tests/*.sh
+
+      - name: Python compile
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py
+
+      - name: Test kali-rootfs-hook.sh
+        run: bash tests/test-kali-rootfs-hook.sh
+
+      - name: Test tools/prepare-inputs.sh (no upload)
+        run: bash tests/test-prepare-inputs.sh

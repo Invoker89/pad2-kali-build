@@ -15,6 +15,12 @@ on:
           pad2-blobs.tar (unit/bt_bdaddr) или в локальном config/bt_bdaddr.
         required: false
         default: ""
+  workflow_call:
+    inputs:
+      bt_bdaddr:
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -25,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out this scaffold
         uses: actions/checkout@v4

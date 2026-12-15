@@ -28,6 +28,36 @@ on:
         description: Publish flashable candidates to the private pad2-artifacts release
         required: true
         default: "true"
+      kali_mirror:
+        description: Kali mirror/snapshot URL (optional; default https://kali.download/kali)
+        required: false
+        default: "https://kali.download/kali"
+  workflow_call:
+    inputs:
+      kali_packages:
+        type: string
+        required: false
+        default: "kali-linux-default,kali-desktop-xfce"
+      kali_gib:
+        type: string
+        required: false
+        default: "180"
+      kali_rootfs_size:
+        type: string
+        required: false
+        default: "16G"
+      build_camera:
+        type: string
+        required: false
+        default: "false"
+      publish_release:
+        type: string
+        required: false
+        default: "true"
+      kali_mirror:
+        type: string
+        required: false
+        default: "https://kali.download/kali"
 
 permissions:
   contents: write
@@ -37,12 +67,13 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
       GNOME: "0"
       DEV: "0"
       SUSPEND: "1"
       VDEC: "1"
       KALI_PACKAGES: ${{ inputs.kali_packages }}
+      KALI_MIRROR: ${{ inputs.kali_mirror }}
       INSTALLATION: pad2-kali
       SIZE: ${{ inputs.kali_rootfs_size }}
       KALI_GIB: ${{ inputs.kali_gib }}
@@ -55,7 +86,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: conasg/pad2-os
-          ref: main
+          # Pinned to the same tested commit as the other workflows.
+          ref: a708a8d14ac324f2520cc2a8421ded1690f2dea0
           path: pad2-os
 
       - name: Record upstream revisions and pin kernel

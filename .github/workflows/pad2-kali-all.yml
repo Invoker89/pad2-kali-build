@@ -1,0 +1,59 @@
+# One-click build for beginners: runs pad2-kali-build (rootfs, Shelf, GPT,
+# UKI) and, after it succeeds, pad2-kali-native-esp (the native ESP for the
+# Shelf menu). Both outputs land in the private pad2-artifacts release.
+#
+# Requires the per-unit inputs in the private pad2-artifacts release:
+#   pad2-blobs.tar, pad2-blobs.tar.sha256, sda-gpt-primary.img,
+#   sda-gpt-backup.img, ssh-public-key.pub
+# (see README, steps 2-3).
+name: pad2-kali-all
+
+on:
+  workflow_dispatch:
+    inputs:
+      kali_packages:
+        description: "Пакеты Kali (по умолчанию kali-linux-default,kali-desktop-xfce)"
+        required: false
+        default: "kali-linux-default,kali-desktop-xfce"
+      kali_gib:
+        description: "Планируемый размер раздела linux в ГиБ (по умолчанию 180)"
+        required: false
+        default: "180"
+      kali_rootfs_size:
+        description: "Размер файла rootfs.img (по умолчанию 16G)"
+        required: false
+        default: "16G"
+      kali_mirror:
+        description: "Зеркало/снимок Kali (URL), по умолчанию https://kali.download/kali"
+        required: false
+        default: "https://kali.download/kali"
+      bt_bdaddr:
+        description: >-
+          Ваш Bluetooth BD_ADDR (AA:BB:CC:DD:EE:FF). Можно оставить пустым,
+          если адрес уже лежит в pad2-blobs.tar (unit/bt_bdaddr) или в
+          локальном config/bt_bdaddr.
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/pad2-kali-build.yml
+    with:
+      kali_packages: ${{ inputs.kali_packages }}
+      kali_gib: ${{ inputs.kali_gib }}
+      kali_rootfs_size: ${{ inputs.kali_rootfs_size }}
+      kali_mirror: ${{ inputs.kali_mirror }}
+      build_camera: "false"
+      publish_release: "true"
+    secrets: inherit
+
+  native-esp:
+    needs: build
+    uses: ./.github/workflows/pad2-kali-native-esp.yml
+    with:
+      bt_bdaddr: ${{ inputs.bt_bdaddr }}
+    secrets: inherit
